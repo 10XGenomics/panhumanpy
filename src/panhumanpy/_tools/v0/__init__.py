@@ -1,5 +1,5 @@
 """
-keras model  metadata for internal use by the package for model version
+onnx model  metadata for internal use by the package for model version
 v0.
 """
 

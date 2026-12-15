@@ -46,9 +46,6 @@ env/
 venv/
 ENV/
 
-# Pixi environments
-.pixi/
-
 # IDE
 .idea/
 .vscode/
@@ -101,3 +98,7 @@ cython_debug/
 
 # macOS system files
 .DS_Store
+
+# Annotation outputs
+*_ANN*.h5ad
+annotated_query.h5ad
