@@ -1528,7 +1528,7 @@ class InferenceTools():
     ----------------
     Methods
       load_inference_model()
-          Load the trained Keras model for inference.
+          Load the trained ONNX model for inference.
       load_model_meta()
           Load and validate model metadata containing configuration 
           parameters.
@@ -1541,7 +1541,7 @@ class InferenceTools():
     Private Attributes
     -----------------
       _inference_model_filename : str
-          Filename of the Keras model file to load.
+          Filename of the ONNX model file to load.
       _model_meta : dict
           Dictionary containing model metadata and configuration 
           parameters.
