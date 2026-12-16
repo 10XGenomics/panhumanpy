@@ -782,8 +782,8 @@ class AzimuthNN_base(AutoloadInferenceTools):
 
         adata_obj = create_anndata(
             self.X_query,
-            self.cells_meta,
-            self.features_meta,
+            coerce_metadata_types(self.cells_meta),
+            coerce_metadata_types(self.features_meta),
         )
 
         if save_path:

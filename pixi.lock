@@ -7420,7 +7420,6 @@ packages:
   - scanpy
   - scikit-learn==1.6.0
   - umap-learn
-  - onnxruntime-gpu ; extra == 'gpu'
   - jupyter>=1.0.0 ; extra == 'notebook'
   requires_python: '>=3.9,<3.14'
 - pypi: https://files.pythonhosted.org/packages/03/e3/d863228849da191d37c54bdd72634fbbcfadd12e910e29e4bdca1b952bb6/statsmodels-0.15.0-cp312-cp312-win_amd64.whl

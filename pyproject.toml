@@ -42,7 +42,6 @@ Issues = "https://github.com/10XGenomics/panhumanpy/issues"
 Preprint = "https://doi.org/10.64898/2026.07.16.738997"
 
 [project.optional-dependencies]
-gpu = ["onnxruntime-gpu"]
 notebook = ["jupyter>=1.0.0"]
 
 [tool.hatch.build.targets.wheel]

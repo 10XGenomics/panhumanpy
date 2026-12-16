@@ -60,6 +60,21 @@ def is_valid_anndata_obj(obj):
     )
 
 
+def onnx_providers():
+    """
+    Execution providers for ONNX Runtime sessions.
+
+    Prefers CUDA when the installed onnxruntime build provides it, and
+    always falls back to the CPU provider.
+    """
+    available = ort.get_available_providers()
+    return [
+        provider
+        for provider in ("CUDAExecutionProvider", "CPUExecutionProvider")
+        if provider in available
+    ]
+
+
 def check_normalization(
         matrix, 
         normalization_override, 
@@ -224,26 +239,67 @@ def reorder_subset_data_matrix(
         feature_panel_template but not in query_features.
     - Columns are reordered to match the exact order in 
         feature_panel_template.
+    - As of v0.3.0, the function drops unneeded columns first to 
+        reduce the matrix to only common features before any 
+        further operations. This avoids creating a large 
+        intermediate matrix of shape (n_cells, n_query_features), 
+        reducing peak memory from O(n_cells × n_query_features) to 
+        O(n_cells × n_template_features).
     """
-    
+
     if not common_features:
         common_features = set(
             query_features
             ).intersection(set(feature_panel_template))
-        
-    extra_features = set(feature_panel_template)-common_features
-    
-        
-    zero_columns = csr_matrix((data_matrix.shape[0], len(extra_features)))
-    data_matrix = hstack([data_matrix, zero_columns])
-    query_features_extended = query_features.copy()
-    query_features_extended.extend(extra_features)
-    
-    reordered_query_indices = [
-        query_features_extended.index(name) 
+
+    extra_features = set(feature_panel_template) - common_features
+
+    # O(1) lookup for query feature indices
+    feature_to_idx = {
+        name: idx for idx, name in enumerate(query_features)
+    }
+
+    # step 1: drop columns not in the template by selecting
+    # only common features from the original matrix.
+    # this reduces the matrix from (n_cells × n_query_features)
+    # to (n_cells × n_common_features).
+    common_indices = [
+        feature_to_idx[name] for name in common_features
+    ]
+    common_names = [
+        query_features[idx] for idx in common_indices
+    ]
+    data_matrix_subset = data_matrix[:, common_indices]
+
+    # release reference to the original full-width matrix
+    del data_matrix
+
+    # step 2: add zero columns for features in the template
+    # that are missing from the query. the matrix is now small 
+    # so this is cheap.
+    if len(extra_features) > 0:
+        zero_columns = csr_matrix(
+            (data_matrix_subset.shape[0], len(extra_features)),
+            dtype=data_matrix_subset.dtype,
+        )
+        data_matrix_subset = hstack(
+            [data_matrix_subset, zero_columns], format='csr'
+        )
+        common_names.extend(extra_features)
+
+    # step 3: reorder columns to match the template order.
+    # the matrix is now (n_cells × n_template_features) so
+    # this operation is on the small output-sized matrix.
+    subset_feature_to_idx = {
+        name: idx for idx, name in enumerate(common_names)
+    }
+    reordered_indices = [
+        subset_feature_to_idx[name] 
         for name in feature_panel_template
-        ]
-    reordered_data_matrix = data_matrix[:,reordered_query_indices]
+    ]
+    reordered_data_matrix = data_matrix_subset[:, reordered_indices]
+
+    del data_matrix_subset
 
     return reordered_data_matrix
 
@@ -255,12 +311,21 @@ def if_full_consistent_hierarchy(cell_label, max_depth):
     predictions returned by the model for a given cell form an 
     internally consistent hierarchy or not.
     '''
+    if max_depth==1:
+        return True
+        
     for i in range(max_depth-1):
         res = (
-            cell_label[i].split("|")[-1] == (
-                cell_label[i+1].split("|")[-2]
+            cell_label[i].split("|") == (
+                cell_label[i+1].split("|")[:-1]
             )
         )
+
+        # Note that the hierarchical ontology of cell labels does not 
+        # have closed faces, but as soon as we tree the empty label ''
+        # as a node, as we do the empty '' between two pipes '||' in this
+        # function, we are introducing a node that can be shared by
+        # multiple parents including itself.
 
         if res==False:
             break
@@ -1630,7 +1695,9 @@ class InferenceTools():
         model_dir_path = self._version_path/"inference_model"
         model_path = model_dir_path / self._inference_model_filename
 
-        session = ort.InferenceSession(str(model_path))
+        session = ort.InferenceSession(
+            str(model_path), providers=onnx_providers()
+        )
 
         return session
     
@@ -1834,7 +1901,9 @@ class InferenceTools():
                 calibration_dir_path / name for name in calibrator_names
             ]
             calibrators = [
-                    ort.InferenceSession(str(path))
+                    ort.InferenceSession(
+                        str(path), providers=onnx_providers()
+                    )
                     for path in calibration_paths
                 ]
         else:
@@ -2462,7 +2531,8 @@ class OutputLabels():
         Parameters
         ----------
         level : int
-            Level to get labels for (1-indexed).
+            Level to get labels for (0-indexed; 0 is the lowest 
+            resolution level, as in level_zero_labels).
             
         Returns
         -------
@@ -2474,7 +2544,7 @@ class OutputLabels():
         IndexError
             If level is out of bounds.
         """
-        labels = self._level_specific_labels_and_final_level[level-1]
+        labels = self._level_specific_labels_and_final_level[level]
         return labels
 
     def all_level_labels(self):

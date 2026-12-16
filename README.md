@@ -23,12 +23,16 @@ Requires Python 3.9 to 3.13.
 pip install git+https://github.com/10XGenomics/panhumanpy.git
 ```
 
-For GPU inference, install the optional extra (this installs `onnxruntime-gpu`,
-which replaces the CPU `onnxruntime` package):
+For GPU inference, replace the CPU runtime with the GPU build of ONNX Runtime
+(the two packages share files, so install only one of them):
 
 ```bash
-pip install "panhumanpy[gpu] @ git+https://github.com/10XGenomics/panhumanpy.git"
+pip uninstall -y onnxruntime
+pip install onnxruntime-gpu
 ```
+
+panhumanpy uses the CUDA provider automatically when it is available and falls
+back to the CPU otherwise.
 
 ## Quick start
 
