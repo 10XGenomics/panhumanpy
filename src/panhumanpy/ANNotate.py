@@ -80,7 +80,7 @@ from panhumanpy.ANNotate_tools import *
 
 ########################################################################
 ###### Base class for low level interactive usage ######################
-model_version_default = 'v0'
+model_version_default = 'v1'
 
 class AzimuthNN_base(AutoloadInferenceTools):
     """

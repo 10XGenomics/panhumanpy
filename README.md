@@ -71,10 +71,10 @@ same file types.
 Model weights (ONNX), label encoders, and the feature panel ship inside the
 package under `src/panhumanpy/_tools/`.
 
-| Version | Notes                                                               |
-|---------|---------------------------------------------------------------------|
-| `v0`    | Initial model                                                       |
-| `v1`    | Adds calibrated predictions (entropy-informed temperature scaling)  |
+| Version        | Notes                                                              |
+|----------------|--------------------------------------------------------------------|
+| `v0`           | Initial model                                                      |
+| `v1` (default) | Adds calibrated predictions (entropy-informed temperature scaling) |
 
 ## Tutorial
 
