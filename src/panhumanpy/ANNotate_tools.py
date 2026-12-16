@@ -5,16 +5,15 @@ annotated panhuman scRNA-seq data.
 
 import argparse
 import os
-import urllib.request
 from pathlib import Path
 import numpy as np
-import tensorflow as tf
-from tensorflow.keras.models import Model, load_model
+import onnxruntime as ort
 import pickle
 import anndata
 import pandas as pd
 from scipy.sparse import csr_matrix, coo_matrix, hstack
 from sklearn.neighbors import NearestNeighbors
+from sklearn.preprocessing import LabelEncoder
 import umap
 import warnings
 from datetime import datetime
@@ -22,27 +21,12 @@ from datetime import datetime
 import sys
 import importlib
 from importlib.resources import files
-from contextlib import contextmanager
-from panhumanpy.loss_fn import *
 
 import warnings
 import gc
 #warnings.filterwarnings("ignore")  make this optional in script
 
 
-
-
-########################################################################
-############# models published on zenodo ###############################
-########################################################################
-########################################################################
-
-MODEL_URLS = {
-    "v0": "https://zenodo.org/records/20401417/files/panhumanpy_inference_model_v0.keras?download=1",
-    "v1": "https://zenodo.org/records/20401417/files/panhumanpy_inference_model_v1.keras?download=1",
-}
-
-CACHE_DIR = Path.home() / ".cache" / "panhumanpy"
 
 
 
@@ -52,38 +36,6 @@ CACHE_DIR = Path.home() / ".cache" / "panhumanpy"
 #######################################################################
 #######################################################################
 
-
-def configure():
-    """
-    Configures TensorFlow GPU settings to optimize memory usage and 
-    performance.
-
-    - Limits default memory allocation on GPU to prevent excessive 
-      consumption
-    - Enables memory growth, allowing TensorFlow to allocate GPU memory 
-      as needed
-    - Sets JIT compilation flag to True for potential performance 
-      improvements
-    - If GPUs are available, prints the number of physical and logical 
-      GPUs detected.      
-    """
-    gpus = tf.config.list_physical_devices('GPU')
-    if gpus:
-        try:
-            for gpu in gpus:
-                tf.config.experimental.set_memory_growth(gpu, True)
-            logical_gpus = tf.config.list_logical_devices('GPU')
-            print(
-                len(gpus), 
-                "Physical GPUs,", 
-                len(logical_gpus), 
-                "Logical GPUs \n"
-                )
-        except RuntimeError as e:
-            print(e)
-            print("\n")
-
-    tf.config.optimizer.set_jit(True)
 
 
 def is_valid_anndata_obj(obj):
@@ -106,6 +58,21 @@ def is_valid_anndata_obj(obj):
         hasattr(obj, "obs") and isinstance(obj.obs, pd.DataFrame) and
         hasattr(obj, "var") and isinstance(obj.var, pd.DataFrame)
     )
+
+
+def onnx_providers():
+    """
+    Execution providers for ONNX Runtime sessions.
+
+    Prefers CUDA when the installed onnxruntime build provides it, and
+    always falls back to the CPU provider.
+    """
+    available = ort.get_available_providers()
+    return [
+        provider
+        for provider in ("CUDAExecutionProvider", "CPUExecutionProvider")
+        if provider in available
+    ]
 
 
 def check_normalization(
@@ -312,7 +279,8 @@ def reorder_subset_data_matrix(
     # so this is cheap.
     if len(extra_features) > 0:
         zero_columns = csr_matrix(
-            (data_matrix_subset.shape[0], len(extra_features))
+            (data_matrix_subset.shape[0], len(extra_features)),
+            dtype=data_matrix_subset.dtype,
         )
         data_matrix_subset = hstack(
             [data_matrix_subset, zero_columns], format='csr'
@@ -852,6 +820,8 @@ def insert_col(df, loc, col_name, col_vals):
     df.insert(loc, col_name, col_vals)
 
     return df
+        
+    
 
 
 def compute_entropy(softmax):
@@ -916,404 +886,6 @@ def coerce_metadata_types(df):
         )
 
     return df_coerced
-
-
-
-def _available_model_versions():
-    """
-    Return the list of model versions available in panhumanpy._tools.
- 
-    Versions are discovered dynamically by listing subdirectories of
-    the _tools package directory whose names start with 'v', mirroring
-    the convention already used by InferenceTools and
-    PostprocessingAzimuthLabels.
- 
-    Returns
-    -------
-    list of str
-        Sorted list of version strings, e.g. ['v0', 'v1'].
-    """
-    tools_module = importlib.import_module("panhumanpy._tools")
-    tools_path = files(tools_module)
-    versions = sorted([
-        entry.name
-        for entry in tools_path.iterdir()
-        if entry.is_dir() and entry.name.startswith("v")
-    ])
-    return versions
- 
- 
-def _load_versioned_ontology_map(model_version):
-    """
-    Load the cell ontology map CSV for the specified model version.
- 
-    Resolves the path via importlib.resources (files()), consistent
-    with how PostprocessingAzimuthLabels loads its postprocessing CSVs.
-    Validates that the version exists, the directory exists, the CSV
-    file exists, and that the required columns are present.
- 
-    Parameters
-    ----------
-    model_version : str
-        Model version string, e.g. 'v0' or 'v1'.
- 
-    Returns
-    -------
-    pandas.DataFrame
-        DataFrame with at minimum the columns:
-        'Annotation_Label', 'CL_Label', 'CL_ID'.
- 
-    Raises
-    ------
-    ValueError
-        If the specified model_version is not available.
-    FileNotFoundError
-        If the cell_ontology_map directory or CSV file is not found
-        for the specified version.
-    ValueError
-        If the CSV is missing required columns.
-    """
-    available = _available_model_versions()
-    if model_version not in available:
-        raise ValueError(
-            f"Model version '{model_version}' is not available. "
-            f"Available versions: {available}"
-        )
- 
-    version_module = importlib.import_module(
-        f"panhumanpy._tools.{model_version}"
-    )
-    version_path = files(version_module)
-    ontology_dir = version_path / "cell_ontology_map"
-    ontology_csv = ontology_dir / "cell_ontology_map.csv"
- 
-    if not ontology_dir.is_dir():
-        raise FileNotFoundError(
-            f"cell_ontology_map directory not found for version "
-            f"'{model_version}'. Expected at: {ontology_dir}"
-        )
- 
-    if not ontology_csv.is_file():
-        raise FileNotFoundError(
-            f"cell_ontology_map.csv not found for version "
-            f"'{model_version}'. Expected at: {ontology_csv}"
-        )
- 
-    ontology_df = pd.read_csv(ontology_csv)
- 
-    required_cols = ["Annotation_Label", "CL_Label", "CL_ID"]
-    missing = [c for c in required_cols if c not in ontology_df.columns]
-    if missing:
-        raise ValueError(
-            f"cell_ontology_map.csv for version '{model_version}' is "
-            f"missing required columns: {missing}"
-        )
- 
-    return ontology_df
- 
- 
-def _make_cl_output_path(input_path, suffix="_CL"):
-    """
-    Construct an output file path by inserting a suffix before the
-    extension. If the resulting path already exists, appends a
-    timestamp (YYYYMMDD_HHMMSS) to avoid overwriting, consistent
-    with the behaviour of pack_adata.
- 
-    Parameters
-    ----------
-    input_path : str
-        Original input file path.
-    suffix : str, default '_CL'
-        Suffix to insert before the file extension.
- 
-    Returns
-    -------
-    str
-        Output path, guaranteed not to collide with an existing file.
-    """
-    base, ext = os.path.splitext(input_path)
-    out_path = f"{base}{suffix}{ext}"
- 
-    if os.path.exists(out_path):
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        out_path = f"{base}{suffix}_{timestamp}{ext}"
-        print(
-            "Output file already exists. Adding timestamp suffix "
-            "to prevent overwrite."
-        )
- 
-    return out_path
- 
- 
-def _map_labels(labels, model_version, include_cl_id):
-    """
-    Core label mapping logic. Maps a list of annotation labels to
-    Cell Ontology terms using the versioned ontology map. Unmapped
-    labels are set to 'unmapped'. A single warning is emitted listing
-    all unique labels that could not be mapped.
- 
-    Parameters
-    ----------
-    labels : list of str
-        Source annotation labels to map.
-    model_version : str
-        Model version string.
-    include_cl_id : bool
-        Whether to also return CL IDs.
- 
-    Returns
-    -------
-    cl_labels : list of str
-        CL label for each input label, or 'unmapped' if not found.
-    cl_id_labels : list of str or None
-        CL ID for each input label, or 'unmapped' if not found.
-        None if include_cl_id is False.
-    """
-    ontology_df = _load_versioned_ontology_map(model_version)
- 
-    label_to_cl = dict(
-        zip(ontology_df["Annotation_Label"], ontology_df["CL_Label"])
-    )
-    label_to_cl_id = dict(
-        zip(ontology_df["Annotation_Label"], ontology_df["CL_ID"])
-    )
- 
-    cl_labels = [label_to_cl.get(label) for label in labels]
- 
-    unmapped_unique = sorted(set(
-        label for label, cl in zip(labels, cl_labels) if cl is None
-    ))
-    if unmapped_unique:
-        warnings.warn(
-            f"The following labels could not be mapped to Cell Ontology "
-            f"terms and have been set to 'unmapped': {unmapped_unique}",
-            UserWarning
-        )
- 
-    cl_labels = [cl if cl is not None else "unmapped" for cl in cl_labels]
- 
-    if include_cl_id:
-        cl_id_labels = [
-            label_to_cl_id.get(label, "unmapped") for label in labels
-        ]
-    else:
-        cl_id_labels = None
- 
-    return cl_labels, cl_id_labels
- 
- 
-def map_to_cell_ontology(
-        data,
-        src_col=None,
-        model_version=None,
-        include_cl_id=False
-        ):
-    """
-    Map annotation labels to Cell Ontology terms.
- 
-    Applies the versioned cell ontology map bundled with the package.
-    Unmapped labels are set to the string 'unmapped' and a single
-    warning is emitted listing all unique labels that could not be
-    mapped.
- 
-    Accepts five input types:
- 
-    - list of str:
-        Maps the labels directly and returns a list of CL labels, or
-        a tuple (cl_labels, cl_id_labels) if include_cl_id is True.
-        src_col is not required for this input type.
- 
-    - str path ending in '.h5ad':
-        Reads the file, annotates obs, writes a new h5ad with '_CL'
-        appended to the stem (e.g. my_data.h5ad -> my_data_CL.h5ad),
-        and returns the annotated AnnData object.
- 
-    - str path ending in '.csv':
-        Reads the CSV as a metadata DataFrame, annotates it, writes a
-        new CSV with '_CL' appended to the stem, and returns the
-        annotated DataFrame.
- 
-    - anndata.AnnData:
-        Annotates .obs in place and returns the AnnData object.
-        No file is written.
- 
-    - pandas.DataFrame:
-        Annotates the DataFrame in place and returns it.
-        No file is written.
- 
-    For file outputs, if the target filename already exists a timestamp
-    suffix (YYYYMMDD_HHMMSS) is appended to avoid overwriting,
-    consistent with the behaviour of pack_adata.
- 
-    Parameters
-    ----------
-    data : list, str, anndata.AnnData, or pandas.DataFrame
-        Input data. See above for how each type is handled.
-    src_col : str or None, optional
-        Name of the column in the metadata carrying the source
-        annotation labels to be mapped. Required for all input types
-        except list.
-    model_version : str or None, optional
-        Model version whose bundled ontology map should be used,
-        e.g. 'v0' or 'v1'. If None, defaults to model_version_default
-        as defined in ANNotate.py. Available versions are discovered
-        dynamically from the panhumanpy._tools directory.
-    include_cl_id : bool, default False
-        If True, also returns or adds CL identifier strings
-        (e.g. 'CL:0000236'), or 'unmapped'. For DataFrame/AnnData/file
-        inputs, the column is named {src_col}_CL_ID.
- 
-    Returns
-    -------
-    For list input:
-        list of str, or tuple (list of str, list of str)
-            cl_labels, and cl_id_labels if include_cl_id is True.
-    For all other inputs:
-        anndata.AnnData or pandas.DataFrame with new columns:
-            {src_col}_CL       CL label, or 'unmapped'.
-            {src_col}_CL_ID    CL ID, or 'unmapped' (if include_cl_id).
- 
-    Raises
-    ------
-    TypeError
-        If data is not one of the supported input types, or if a string
-        path does not end in '.h5ad' or '.csv'.
-    ValueError
-        If model_version is not in the list of available versions,
-        or if src_col is not provided for non-list input types,
-        or if src_col is not present in the metadata.
-    FileNotFoundError
-        If an h5ad or CSV path does not exist, or if the ontology map
-        files are missing for the specified version.
- 
-    Warns
-    -----
-    UserWarning
-        Emitted once, listing all unique labels that could not be
-        mapped to a CL term.
- 
-    Examples
-    --------
-    Map a list of labels directly:
- 
-    >>> cl_labels, cl_ids = map_to_cell_ontology(
-    ...     ['B cell', 'T cell', 'UnknownType'],
-    ...     include_cl_id=True
-    ... )
- 
-    Apply to an AnnData object:
- 
-    >>> adata = map_to_cell_ontology(adata, src_col='azimuth_fine')
- 
-    Apply to an h5ad file, include CL IDs, use v1 map:
- 
-    >>> adata = map_to_cell_ontology(
-    ...     'my_data.h5ad',
-    ...     src_col='azimuth_fine',
-    ...     model_version='v1',
-    ...     include_cl_id=True
-    ... )
- 
-    Apply to a metadata CSV:
- 
-    >>> df = map_to_cell_ontology(
-    ...     'my_metadata.csv',
-    ...     src_col='azimuth_broad'
-    ... )
-    """
-    if model_version is None:
-        from panhumanpy.ANNotate import model_version_default
-        model_version = model_version_default
- 
-    # ── list input: map directly and return ───────────────────────────
-    if isinstance(data, list):
-        cl_labels, cl_id_labels = _map_labels(
-            data, model_version, include_cl_id
-        )
-        if include_cl_id:
-            return cl_labels, cl_id_labels
-        return cl_labels
- 
-    # ── all other input types require src_col ─────────────────────────
-    if src_col is None:
-        raise ValueError(
-            "src_col must be provided for AnnData, DataFrame, "
-            "and file path inputs."
-        )
- 
-    def _apply_to_df(df):
-        if src_col not in df.columns:
-            raise ValueError(
-                f"Column '{src_col}' not found in metadata. "
-                f"Available columns: {list(df.columns)}"
-            )
-        labels = df[src_col].tolist()
-        cl_labels, cl_id_labels = _map_labels(
-            labels, model_version, include_cl_id
-        )
-        src_col_idx = df.columns.get_loc(src_col)
-        cl_col = f"{src_col}_CL"
-        df_out = insert_col(df, src_col_idx + 1, cl_col, cl_labels)
-        if include_cl_id:
-            cl_id_col = f"{src_col}_CL_ID"
-            cl_col_idx = df_out.columns.get_loc(cl_col)
-            df_out = insert_col(
-                df_out, cl_col_idx + 1, cl_id_col, cl_id_labels
-            )
-        return df_out
- 
-    if isinstance(data, str):
-        if data.endswith(".h5ad"):
-            if not os.path.isfile(data):
-                raise FileNotFoundError(
-                    f"h5ad file not found: {data}"
-                )
-            adata = anndata.read_h5ad(data)
-            adata.obs = _apply_to_df(adata.obs)
-            out_path = _make_cl_output_path(data)
-            adata.write(out_path)
-            print(f"Annotated h5ad saved to: {out_path}")
-            return adata
- 
-        elif data.endswith(".csv"):
-            if not os.path.isfile(data):
-                raise FileNotFoundError(
-                    f"CSV file not found: {data}"
-                )
-            df = pd.read_csv(data)
-            df = _apply_to_df(df)
-            out_path = _make_cl_output_path(data)
-            df.to_csv(out_path, index=False)
-            print(f"Annotated CSV saved to: {out_path}")
-            return df
- 
-        else:
-            raise TypeError(
-                f"String path must end in '.h5ad' or '.csv', "
-                f"got: '{data}'"
-            )
- 
-    elif isinstance(data, anndata.AnnData):
-        data.obs = _apply_to_df(data.obs)
-        return data
- 
-    elif isinstance(data, pd.DataFrame):
-        return _apply_to_df(data)
- 
-    else:
-        raise TypeError(
-            "data must be a list, an anndata.AnnData, a pandas "
-            "DataFrame, a path string to an .h5ad file, or a path "
-            f"string to a .csv file. Got: {type(data)}"
-        )
- 
-
-        
-
-
-
-
-
 
 
 
@@ -1404,7 +976,7 @@ class Inference():
     Attributes
       _X : numpy.ndarray or scipy.sparse matrix
           The input expression matrix of shape (n_samples, n_features).
-      _model : keras.Model
+      _model : onnxruntime.InferenceSession
           The trained neural network model used for making predictions.
       _label_encoders : list
           List of label encoder objects (one per hierarchical level) 
@@ -1416,8 +988,6 @@ class Inference():
           X.shape[0] // eval_batch_size.
       _max_depth : int
           Maximum number of hierarchical levels to process.
-      _verbose: bool
-          Bool enabling suppression of messages displayed.
 
     Private Methods
       run_on_minibatch(minibatch)
@@ -1439,7 +1009,7 @@ class Inference():
             label_encoders, 
             eval_batch_size, 
             max_depth,
-            verbose=True
+            model_version
             ):
         """
         Initialize the Inference object with input data, model, and 
@@ -1450,7 +1020,7 @@ class Inference():
         X : numpy.ndarray or scipy.sparse matrix
             The input expression matrix of shape (n_samples, n_features).
             Can be sparse for memory efficiency.
-        model : keras.Model
+        model : onnxruntime.InferenceSession
             The trained neural network model to be used for inference.
             Should output a list of tensors, one per hierarchical level.
         label_encoders : list
@@ -1463,8 +1033,8 @@ class Inference():
         max_depth : int
             The maximum number of hierarchical levels to process in the
             classification taxonomy.
-        verbose: bool
-            Bool enabling suppression of messages displayed. 
+        model_version : str
+            Model version to use for inference.
         """
         self._X = X
         self._model = model
@@ -1472,7 +1042,7 @@ class Inference():
         self._eval_batch_size = eval_batch_size
         self._eval_steps = X.shape[0]//self._eval_batch_size
         self._max_depth = max_depth
-        self._verbose = verbose
+        self._model_version = model_version
 
     def run_on_minibatch(self, minibatch):
         """
@@ -1489,7 +1059,8 @@ class Inference():
             The model's predictions (softmax probabilities) for 
             the minibatch.
         """
-        y_mb = self._model.predict(minibatch)
+
+        y_mb = self._model.run(None, {"input_layer": minibatch.astype(np.float32)})
 
         return y_mb
     
@@ -1537,29 +1108,39 @@ class Inference():
         class_levels_cache = []
         prob_levels_cache = []
 
+        # This function must now return a list of NumPy arrays
         y_mb = self.run_on_minibatch(minibatch)
 
         for i in range(self._max_depth):
+            # No change here, just appending the NumPy array to a list
             softmax_mb_levels_cache[i].append(y_mb[i])
 
-            class_outs = tf.expand_dims(
-                tf.cast(tf.argmax(y_mb[i], axis=-1), tf.int32), 
-                axis=1
-                )
+            # Find the index of the highest probability prediction
+            # TF: tf.argmax(y_mb[i], axis=-1) -> NP: np.argmax(...)
+            class_indices = np.argmax(y_mb[i], axis=-1)
+
+            # Add a new dimension to make it a column vector for concatenation
+            # TF: tf.expand_dims(tf.cast(..., tf.int32), axis=1) -> NP: np.expand_dims(...)
+            class_outs = np.expand_dims(class_indices.astype(np.int32), axis=1)
             class_levels_cache.append(class_outs)
 
-            max_probs = tf.reduce_max(y_mb[i], axis=-1, keepdims=True)
+            # Find the highest probability value itself
+            # TF: tf.reduce_max(..., keepdims=True) -> NP: np.max(...)
+            max_probs = np.max(y_mb[i], axis=-1, keepdims=True)
             prob_levels_cache.append(max_probs)
 
-        class_preds_mb = tf.concat(class_levels_cache, axis=1)
-        max_probs_mb = tf.concat(prob_levels_cache, axis=1)
+        # Concatenate the results from all levels into single arrays
+        # TF: tf.concat(...) -> NP: np.concatenate(...)
+        class_preds_mb = np.concatenate(class_levels_cache, axis=1)
+        max_probs_mb = np.concatenate(prob_levels_cache, axis=1)
 
+        # Append the results for the entire minibatch to the main caches
         class_preds_mb_cache.append(class_preds_mb)
         max_probs_mb_cache.append(max_probs_mb)
 
         return (
-            softmax_mb_levels_cache, 
-            class_preds_mb_cache, 
+            softmax_mb_levels_cache,
+            class_preds_mb_cache,
             max_probs_mb_cache
         )
     
@@ -1602,13 +1183,12 @@ class Inference():
         class_preds_mb_cache = []
         max_probs_mb_cache = []
 
-        if self._verbose:
+        print(
+            f"Splitting query data into {self._eval_steps+1} "
+            "evaluation batches.\n"
+            )
 
-            print(
-                f"Splitting query data into {self._eval_steps+1} "
-                "evaluation batches.\n"
-                )
-            print("Running model:")
+        print(f"Running model: {self._model_version}")
 
         for i in range(self._eval_steps):
             start_idx = i*self._eval_batch_size
@@ -1654,8 +1234,8 @@ class Inference():
         softmax_vals_all = [
             np.concatenate(level, axis=0) for level in softmax_mb_levels_cache
         ]
-        class_preds = tf.concat(class_preds_mb_cache, axis=0)
-        max_probs = tf.concat(max_probs_mb_cache, axis=0)
+        class_preds = np.concatenate(class_preds_mb_cache, axis=0)
+        max_probs = np.concatenate(max_probs_mb_cache, axis=0)
 
         assert self._max_depth==class_preds.shape[1], (
             "The array of all predictions should have dimensions consistent "
@@ -1725,8 +1305,7 @@ class Inference():
             'softmax_vals_all':softmax_vals_all
             }
         )
-
-
+    
 class CalibrationSingleClassifier():
     """
     Calibrate softmax outputs. Can accommodate different calibration 
@@ -1762,21 +1341,20 @@ class CalibrationSingleClassifier():
     _eval_steps : int
         Number of complete evaluation batches, computed as 
         softmax.shape[0] // eval_batch_size.
-    _verbose: bool
-        Bool enabling suppression of messages displayed.
         
     Examples
     --------
     >>> import numpy as np
-    >>> from tensorflow.keras.models import load_model
+    >>> import onnxruntime as ort
     >>> 
-    >>> # Get softmax outputs from a Keras model
-    >>> main_model = load_model('classifier_model.keras')
-    >>> softmax_outputs = main_model.predict(X_data)  
+    >>> # Get softmax outputs from an ONNX model
+    >>> main_model = ort.InferenceSession('classifier_model.onnx')
+    >>> input_name = main_model.get_inputs()[0].name
+    >>> softmax_outputs = main_model.run(None, {input_name: X_data})[0]
     >>> # Shape: (n_samples, n_classes)
     >>> 
     >>> # Load a trained temperature scaling model
-    >>> calibrator = load_model('temperature_scaling_model.keras')
+    >>> calibrator = ort.InferenceSession('temperature_scaling_model.onnx')
     >>> 
     >>> # Initialize calibration object
     >>> calibration = CalibrationSingleClassifier(
@@ -1804,8 +1382,7 @@ class CalibrationSingleClassifier():
     def __init__(
         self,
         softmax,
-        eval_batch_size,
-        verbose=True
+        eval_batch_size
     ):
         """
         Initialize the CalibrationSingleClassifier.
@@ -1816,14 +1393,11 @@ class CalibrationSingleClassifier():
             Softmax probability outputs with shape (n_samples, n_classes).
         eval_batch_size : int
             Batch size for processing softmax outputs.
-        verbose: bool
-            Bool enabling suppression of messages displayed.
         """
         self._softmax = softmax
         self._calibrated_softmax = softmax
         self._eval_batch_size = eval_batch_size
         self._eval_steps = softmax.shape[0]//self._eval_batch_size
-        self._verbose = verbose
 
     def calibrate(self, name, *args, **kwargs):
         """
@@ -1901,8 +1475,14 @@ class CalibrationSingleClassifier():
         ent = np.array(ent, dtype=np.float32).reshape(-1, 1)
 
         logits = softmax_to_logits(softmax_minibatch)
-
-        out_minibatch = calibrator((logits, ent))
+        # out_minibatch = calibrator((logits, ent))
+        input_name_logits = calibrator.get_inputs()[0].name
+        input_name_entropy = calibrator.get_inputs()[1].name
+        output_name = calibrator.get_outputs()[0].name
+        out_minibatch = calibrator.run(
+            [output_name], 
+            {input_name_logits: logits, input_name_entropy: ent}
+        )[0]
 
         return out_minibatch
 
@@ -1947,11 +1527,10 @@ class CalibrationSingleClassifier():
         The method prints progress information including the number of 
         batches being processed.
         """
-        if self._verbose:
-            print(
-                f"Splitting softmax outputs into {self._eval_steps+1} "
-                "batches.\n"
-                )
+        print(
+            f"Splitting softmax outputs into {self._eval_steps+1} "
+            "batches.\n"
+            )
 
         calibrated_softmax_cache = []
 
@@ -2000,15 +1579,7 @@ class CalibrationSingleClassifier():
         )
 
         return self._calibrated_softmax
-            
-
-
-
-        
-
-
-
-
+    
 class InferenceTools():
     """
     Load and manage the necessary components required for model inference.
@@ -2022,7 +1593,7 @@ class InferenceTools():
     ----------------
     Methods
       load_inference_model()
-          Load the trained Keras model for inference.
+          Load the trained ONNX model for inference.
       load_model_meta()
           Load and validate model metadata containing configuration 
           parameters.
@@ -2031,17 +1602,15 @@ class InferenceTools():
       load_inference_feature_panel()
           Load the feature panel for subsetting query data (supervised 
           pipeline only).
-      load_calibrators()
-          Load calibration models, if any.
           
     Private Attributes
     -----------------
       _inference_model_filename : str
-          Filename of the Keras model file to load.
+          Filename of the ONNX model file to load.
       _model_meta : dict
           Dictionary containing model metadata and configuration 
           parameters.
-      _inference_encoders_filename : str
+      _inference_encoders_file_basename : str
           Filename of the pickled label encoders.
       _inference_feature_panel_filename : str
           Filename of the text file containing feature names.
@@ -2049,18 +1618,14 @@ class InferenceTools():
           Type of annotation pipeline to use (e.g., 'supervised').
       _model_version: str
           Model version to use for inference (e.g., 'v0'). 
-      _version_path: str
-          Traversable directory path to the specified version.
-      _version_model: module
-          Model version directory imported as module.
     """
 
     def __init__(
             self, 
             annotation_pipeline,
             model_version,
-            inference_model_filename='inference_model.keras',
-            inference_encoders_filename='inference_encoders.pkl',
+            inference_model_filename='inference_model.onnx',
+            inference_encoders_file_basename='inference_encoders_level',
             inference_feature_panel_filename='inference_feature_panel.txt'
             ):
         """
@@ -2073,22 +1638,26 @@ class InferenceTools():
             'self-supervised', currently the only pipeline implemented
             is 'supervised'). Determines which components are required 
             for inference.
-        model_version: str
-            Model version to be used. Model version naming convention:
-            f"v{i}" for panhumanpy i.x.y .
         inference_model_filename : str, optional
-            Filename of the Keras model file to load, by default 
-            'inference_model.keras'.
-        inference_encoders_filename : str, optional
+            Filename of the ONNX model file to load, by default 
+            'inference_model.onnx'.
+        model_meta : dict
+            Dictionary containing model metadata and configuration 
+            parameters. Must include specific keys depending on the 
+            annotation pipeline.
+        inference_encoders_file_basename : str, optional
             Filename of the pickled label encoders, by default 
             'inference_encoders.pkl'.
         inference_feature_panel_filename : str, optional
             Filename of the text file containing feature names,
             by default 'inference_feature_panel.txt'.
+        model_version: str
+            Model version to be used. Model version naming convention:
+            f"v{i}" for panhumanpy i.x.y .
         """
         
         self._inference_model_filename = inference_model_filename
-        self._inference_encoders_filename = inference_encoders_filename
+        self._inference_encoders_file_basename = inference_encoders_file_basename
         self._inference_feature_panel_filename = (
             inference_feature_panel_filename
         )
@@ -2102,42 +1671,35 @@ class InferenceTools():
         self._model_meta = self._version_module.model_meta
         self._version_path = files(self._version_module)
 
+
     def load_inference_model(self):
         """
-        Load the trained Keras model for inference.
+        Load the trained ONNX model for inference.
         
-        On first use, downloads the model from Zenodo to
-        ~/.cache/panhumanpy/<version>/inference_model/. 
-        Subsequent calls load directly from cache.
+        Loads the model from a predefined directory structure using the
+        filename specified during initialization. The model is expected
+        to be in the ONNX format.
         
         Returns
         -------
-        keras.Model
-            The loaded model used for inference.
+        onnxruntime.InferenceSession
+            The loaded ONNX model session used for inference.
+            
+        Notes
+        -----
+        The model must be saved in the 'inference_model' directory 
+        accessible via the 'files' import system. Model name must 
+        correspond to the name provided to the object at initialization.
         """
-        model_cache_dir = (
-            CACHE_DIR / self._model_version / "inference_model"
+
+        model_dir_path = self._version_path/"inference_model"
+        model_path = model_dir_path / self._inference_model_filename
+
+        session = ort.InferenceSession(
+            str(model_path), providers=onnx_providers()
         )
-        model_path = model_cache_dir / self._inference_model_filename
 
-        if not model_path.exists():
-            if self._model_version not in MODEL_URLS:
-                raise ValueError(
-                    f"No download URL found for model version "
-                    f"'{self._model_version}'. Available versions: "
-                    f"{list(MODEL_URLS.keys())}"
-                )
-            model_cache_dir.mkdir(parents=True, exist_ok=True)
-            url = MODEL_URLS[self._model_version]
-            print(
-                f"Downloading model '{self._model_version}' to "
-                f"{model_path} ..."
-            )
-            urllib.request.urlretrieve(url, model_path)
-            print("Download complete.\n")
-
-        model = load_model(model_path)
-        return model
+        return session
     
     def load_model_meta(self):
         """
@@ -2178,11 +1740,6 @@ class InferenceTools():
             "key 'inference_model_name'"
         )
 
-        assert 'inference_model_loss_function' in meta_dict.keys(),(
-            "model metadata dict must have a key "
-            "'inference_model_loss_function'"
-        )
-
         assert 'max_depth' in meta_dict.keys(), (
             "model metadata dict must have a key 'max_depth'."
         )
@@ -2209,49 +1766,7 @@ class InferenceTools():
             assert isinstance(meta_dict['feature_panel_size'], int),(
                 "feature_panel_size must be an integer."
             )
-        
-        assert 'calibration' in meta_dict.keys(), (
-            "model metadata dict must have a key 'calibration'."
-        )
-        
-        assert 'calibrator_filenames' in meta_dict.keys(), (
-            "model metadata dict must have a key 'calibrator_filenames'."
-        )
-
-        if meta_dict['calibration'] is not None:
-            assert isinstance(meta_dict['calibration'], str), (
-                "calibration must be a string or None."
-            )
-        
-        assert isinstance(meta_dict['calibrator_filenames'], list), (
-            "calibrators must be a list."
-        )
-
-        if meta_dict['calibration'] is None:
-            assert len(meta_dict['calibrator_filenames'])==0, (
-                "'calibration' and 'calibrator_filenames' entries mutually inconsistent." 
-            )
-        else:
-            assert len(meta_dict['calibrator_filenames'])==meta_dict['max_depth'], (
-                "calibrator model names should be provided for each \
-                hierarchical level when calibration is not None."
-            )
-
-        if len(meta_dict['calibrator_filenames']) > 0:
-            calibration_dir_path = self._version_path / "calibration"
-            for calibrator_filename in meta_dict['calibrator_filenames']:
-                calibrator_path = calibration_dir_path / calibrator_filename
-                assert calibrator_path.exists(), (
-                    f"Calibrator file '{calibrator_filename}' not found in calibration "
-                    f"directory. Expected at: {calibrator_path}"
-                )
-                assert calibrator_path.is_file(), (
-                    f"Calibrator '{calibrator_filename}' exists but is not a file. "
-                    f"Path: {calibrator_path}"
-                )
-                assert calibrator_path.suffix == '.keras', (
-                    f"Expected .keras file, got: {calibrator_path}"
-                )
+        # enforce existence of certain key:vals here
 
         return meta_dict
 
@@ -2260,9 +1775,9 @@ class InferenceTools():
         Load label encoders used for decoding model predictions.
         
         Loads pickled label encoder objects from a predefined directory
-        structure using the version and filename specified during 
-        initialization. These encoders are used to convert numeric 
-        predictions back to string labels.
+        structure using the filename specified during initialization.
+        These encoders are used to convert numeric predictions back to
+        string labels.
         
         Returns
         -------
@@ -2273,16 +1788,20 @@ class InferenceTools():
         Notes
         -----
         The encoders must be saved as a pickle file in the 
-        'inference_encoders' directory within the version directory 
-        (for e.g. "v0") that is accessible via the 'files' import
+        'inference_encoders' directory accessible via the 'files' import
          system, and the name of the pickled file must correspond to the
          name provided to this object at initialization.
         """
-        encoders_dir_path = self._version_path/"inference_encoders"
-        encoders_path = encoders_dir_path / self._inference_encoders_filename
+        encoders_dir_path = self._version_path / "inference_encoders"
+        list_of_encoder_files = sorted([y for y in encoders_dir_path.iterdir() if not y.is_dir() 
+                and y.name.startswith(self._inference_encoders_file_basename) and y.name.endswith(".txt")], 
+                key=lambda x: x.name)
 
-        with open(encoders_path, 'rb') as f:
-            encoders = pickle.load(f)
+        encoders = []
+        for encoder_file in list_of_encoder_files:
+            list_of_classes = np.loadtxt(encoder_file, dtype=str, delimiter=",")
+            label_encoder = LabelEncoder().fit(list_of_classes)
+            encoders.append(label_encoder)
 
         return encoders
     
@@ -2311,14 +1830,14 @@ class InferenceTools():
         Notes
         -----
         The feature panel must be saved as a text file in the 
-        'inference_feature_panel' directory within the version directory
-        that should be accessible via the 'files' import system, with 
-        the filename matching the name passed at initialization. 
+        'inference_feature_panel' directory accessible via the 'files' 
+        import system, with the filename matching the name passed to this
+        object at initialization. 
         
         For non-supervised pipelines, this method returns None.
         """
         if self._annotation_pipeline == 'supervised':
-            feat_dir_path = self._version_path/"inference_feature_panel"
+            feat_dir_path = self._version_path / "inference_feature_panel"
             feat_path = feat_dir_path / self._inference_feature_panel_filename
 
             with open(feat_path, "r") as f:
@@ -2346,21 +1865,20 @@ class InferenceTools():
             return feat_list
         else:
             return None
-
     def load_calibrators(self):
         """
-        Load the trained Keras models for calibration.
+        Load the trained Onnx models for calibration.
         
         Loads the models from a predefined directory structure using the
         version and the calibration filenames pre-defined for that version. 
-        The models are expected to be in .keras format. If available, custom
+        The models are expected to be in .onnx format. If available, custom
         objects required for model loading are imported from the version's
         calibration.custom_objects module.
         
         Returns
         -------
-        list of keras.Model
-            List of loaded keras models with length = max_depth, if 
+        list of onnx.Model
+            List of loaded onnx models with length = max_depth, if 
             calibrators are available.
             
         Notes
@@ -2375,60 +1893,19 @@ class InferenceTools():
         any custom calibration objects required by the models. If this module
         is not found, models will be loaded without custom objects.
         """
-        calib_dir_path = self._version_path/"calibration"
+        calibration_dir_path = self._version_path/"calibration"
         calibrator_names = self._model_meta['calibrator_filenames']
         
         if len(calibrator_names) > 0:
-            calib_paths = [
-                calib_dir_path / name for name in calibrator_names
+            calibration_paths = [
+                calibration_dir_path / name for name in calibrator_names
             ]
-
-            # Try to load custom objects if the module exists
-            custom_obj_dict = None
-            try:
-                custom_objects_module = importlib.import_module(
-                    f"{self._version_module.__name__}.calibration.custom_objects"
-                )
-                
-                custom_calibration_objects = (
-                    custom_objects_module.custom_calibration_objects
-                )
-
-                calibration_method = self._model_meta['calibration']
-                assert calibration_method in custom_calibration_objects.keys(), (
-                    f"Calibration method {calibration_method} as specified "
-                    f"in metadata for version {self._model_version} not found"
-                    " in custom_calibration_objects dictionary in calibration tools." 
-                )
-
-                custom_obj_names = [
-                    val.__name__ for val in custom_calibration_objects.values()
+            calibrators = [
+                    ort.InferenceSession(
+                        str(path), providers=onnx_providers()
+                    )
+                    for path in calibration_paths
                 ]
-
-                custom_obj_dict = {
-                    obj_name: getattr(custom_objects_module, obj_name)
-                    for obj_name in custom_obj_names
-                }
-                
-            except (ImportError, ModuleNotFoundError):
-                # Custom objects module doesn't exist, load models without custom objects
-                custom_obj_dict = None
-
-            if custom_obj_dict is not None:
-                calibrators = [
-                    load_model(path, custom_objects=custom_obj_dict) 
-                    for path in calib_paths
-                ]
-            else:
-                calibrators = [
-                    load_model(path) 
-                    for path in calib_paths
-                ]
-                
-            assert len(calibrators) == self._model_meta['max_depth'], (
-                f"Expected {self._model_meta['max_depth']} calibrators, "
-                f"got {len(calibrators)}"
-            )
         else:
             calibrators = None
 
@@ -2451,7 +1928,7 @@ class AutoloadInferenceTools(InferenceTools):
     
     Attributes
     ----------
-    inference_model : keras.Model
+    inference_model : onnxruntime.InferenceSession
         The loaded model for inference (from load_inference_model).
     model_meta : dict
         Dictionary of model metadata (from load_model_meta).
@@ -2460,9 +1937,6 @@ class AutoloadInferenceTools(InferenceTools):
     inference_feature_panel : list or None
         List of features for subsetting data, or None for non-supervised
         pipelines (from load_inference_feature_panel).
-    calibrators: list of keras.Model or None
-        List of keras Models (if any) that is max_depth long for 
-        calibration.
         
     Notes
     -----
@@ -2661,23 +2135,27 @@ class QueryObj():
 
 class ReadQueryObj(QueryObj):
     """
-    Reads and initializes a QueryObj directly from an AnnData file.
+    Reads and initializes a QueryObj directly from a file on disk.
     
     This class extends QueryObj to provide functionality for loading 
-    AnnData objects from disk. It validates the file type, reads the 
-    data using the anndata library, and initializes the parent QueryObj 
-    with the loaded data. This simplifies the process of creating query 
+    query data from disk. It validates the file type, reads the data, 
+    and initializes the parent QueryObj with the loaded data. Two 
+    formats are supported: 10x Genomics feature-barcode matrices 
+    (.h5, e.g. filtered_feature_bc_matrix.h5), read with 
+    scanpy.read_10x_h5, and AnnData files (.h5ad), read with the 
+    anndata library. This simplifies the process of creating query 
     objects for inference pipelines by handling the file loading step.
     
     Parameters
     ----------
     query_path : str
-        Path to the AnnData file (.h5ad format) containing the query data.
+        Path to a 10x Genomics .h5 file or an AnnData .h5ad file 
+        containing the query data.
         
     Attributes
     ----------
     query_path : str
-        The path to the AnnData file that was loaded.
+        The path to the file that was loaded.
     query : anndata.AnnData
         The loaded AnnData object containing query data with expression 
         matrix, cell metadata, and feature metadata.
@@ -2685,22 +2163,30 @@ class ReadQueryObj(QueryObj):
     Raises
     ------
     ValueError
-        If the provided file is not in .h5ad format.
+        If the provided file is not in .h5 or .h5ad format.
         
     Examples
     --------
-    >>> query_obj = ReadQueryObj("path/to/query_data.h5ad")
+    >>> query_obj = ReadQueryObj("path/to/filtered_feature_bc_matrix.h5")
     >>> X = query_obj.X_query()
     >>> features = query_obj.query_features()
     """
 
     def __init__(self, query_path):
-        query_filetype = query_path.split('.')[-1]
-        if query_filetype!='h5ad':
-            raise ValueError("Query filetype should be h5ad.")        
+        query_path = os.fspath(query_path)
+        query_filetype = query_path.split('.')[-1].lower()
+        if query_filetype not in ('h5', 'h5ad'):
+            raise ValueError(
+                "Query filetype should be h5 (10x Genomics) or h5ad."
+            )
 
         self.query_path = query_path
-        query = anndata.read_h5ad(self.query_path)
+        if query_filetype == 'h5':
+            import scanpy as sc
+            query = sc.read_10x_h5(self.query_path)
+            query.var_names_make_unique()
+        else:
+            query = anndata.read_h5ad(self.query_path)
 
         super().__init__(query)
 
@@ -2933,7 +2419,6 @@ class OutputLabels():
         (num_cells, max_depth).
     labels_prob : numpy.ndarray
         Probability scores associated with each prediction.
-        These scores could be pre or post-calibration.
     max_depth : int
         Maximum depth of the hierarchical classification.
     num_cells : int
@@ -2947,14 +2432,10 @@ class OutputLabels():
         Labels at the top level (level 0) of the hierarchy.
     final_level_labels : numpy.ndarray
         Labels at the final level determined for each cell.
-    level_zero_prob : numpy.ndarray
-        Probabilities for the top level predictions.
-        Could be calibrated confidence scores or uncalibrated softmax
-        values (depending on the specific pipeline implemented).
-    final_level_prob : numpy.ndarray
-        Probabilities for the final level predictions.
-        Could be calibrated confidence scores or uncalibrated softmax
-        values (depending on the specific pipeline implemented).
+    level_zero_softmax_prob : numpy.ndarray
+        Softmax probabilities for the top level predictions.
+    final_level_softmax_prob : numpy.ndarray
+        Softmax probabilities for the final level predictions.
     full_consistent_hierarchy : list
         Flags indicating whether each cell has a fully consistent 
         hierarchy.
@@ -2999,8 +2480,8 @@ class OutputLabels():
             self._max_depth+1
         ]
 
-        self.level_zero_prob = self._labels_prob[:,0]
-        self.final_level_prob = self._labels_prob[
+        self.level_zero_softmax_prob = self._labels_prob[:,0]
+        self.final_level_softmax_prob = self._labels_prob[
             np.arange(self._num_cells), 
             self._final_levels_array
             ]
@@ -3013,11 +2494,9 @@ class OutputLabels():
         self.full_consistent_hierarchy = full_consistent_hierarchy
 
        
-    def level_specific_prob(self, level):
+    def level_specific_softmax_prob(self, level):
         """
-        Get probabilities for a specific hierarchical level.
-        These could be calibrated confidence scores or raw softmax values,
-        depending on the specific pipeline that has been implemented.
+        Get softmax probabilities for a specific hierarchical level.
         
         Parameters
         ----------
@@ -3027,7 +2506,7 @@ class OutputLabels():
         Returns
         -------
         numpy.ndarray
-            Probabilities for the specified level.
+            Softmax probabilities for the specified level.
             
         Raises
         ------
@@ -3041,8 +2520,8 @@ class OutputLabels():
         if level < 1 or level > self._max_depth:
             raise ValueError(f"level must be between 1 and {self._max_depth}")
         
-        probs = self._labels_prob[:,level-1]
-        return probs
+        softmax_probs = self._labels_prob[:,level-1]
+        return softmax_probs
         
 
     def level_specific_labels(self, level):
@@ -3052,7 +2531,8 @@ class OutputLabels():
         Parameters
         ----------
         level : int
-            Level to get labels for (1-indexed).
+            Level to get labels for (0-indexed; 0 is the lowest 
+            resolution level, as in level_zero_labels).
             
         Returns
         -------
@@ -3112,10 +2592,8 @@ class PostprocessingAzimuthLabels(OutputLabels):
         Maximum depth of the hierarchical classification.
     num_cells : int
         Number of cells/samples in the query data.
-    probs : list of numpy.ndarray
-        Probability arrays for each level of the hierarchy.
-        These values could be calibrated confidence scores or 
-        uncalibrated softmax values depending on the pipeline implemented.
+    softmax_probs : list of numpy.ndarray
+        Softmax probability arrays for each level of the hierarchy.
     encoders : list
         List of label encoders used during model training/inference.
     refine_level : str
@@ -3125,11 +2603,8 @@ class PostprocessingAzimuthLabels(OutputLabels):
         
     Attributes
     ----------
-    probs : list of numpy.ndarray
-        Probability arrays for each level.
-        These values could be calibrated confidence scores, or 
-        uncalibrated softmax values depending on the pipeline that has 
-        been implemented.
+    softmax_probs : list of numpy.ndarray
+        Softmax probability arrays for each level.
     refine_level : str
         Selected level of refinement.
     encoders : list
@@ -3164,7 +2639,7 @@ class PostprocessingAzimuthLabels(OutputLabels):
         labels_prob, 
         max_depth, 
         num_cells,
-        probs,
+        softmax_probs,
         encoders,
         refine_level,
         model_version
@@ -3182,7 +2657,7 @@ class PostprocessingAzimuthLabels(OutputLabels):
             num_cells
             )
 
-        self.probs = probs
+        self.softmax_probs = softmax_probs
         self.refine_level = refine_level
         self.encoders = encoders
 
@@ -3194,7 +2669,7 @@ class PostprocessingAzimuthLabels(OutputLabels):
             postprocessing_dir_path = version_path/"postprocessing"
         except (ImportError, ModuleNotFoundError) as e:
             raise RuntimeError(
-                "postprocessing module not found. Please ensure it is installed."
+                "postprocessing module not found. Please ensure it is installed"
             ) from e
 
         self.refined_annotations_file_name = (
@@ -3293,7 +2768,7 @@ class PostprocessingAzimuthLabels(OutputLabels):
 
         softmax = {
             f"arr_{i}": np.array(row) for i, row 
-            in enumerate(self.probs)
+            in enumerate(self.softmax_probs)
             }
 
         return softmax
@@ -3446,486 +2921,3 @@ class PostprocessingAzimuthLabels(OutputLabels):
             refined_labels.append(refined_label)
 
         return refined_labels
-
-
-
-class Embeddings():
-    """
-    Extracts embeddings from intermediate layers of a neural network 
-    model.
-    
-    This class facilitates the extraction of feature embeddings from a 
-    specified intermediate layer of a neural network model, which can be
-     useful for dimensionality reduction, visualization, or downstream 
-     analysis tasks.
-    
-    Parameters
-    ----------
-    model : tensorflow.keras.Model
-        The neural network model from which to extract embeddings.
-    embedding_layer_name : str
-        The name of the intermediate layer to extract embeddings from.
-        
-    Attributes
-    ----------
-    model : tensorflow.keras.Model
-        The original neural network model.
-    embedding_layer : str
-        The name of the layer used for embedding extraction.
-    embedding_model : tensorflow.keras.Model
-        A derived model that outputs the embeddings from the specified 
-        layer.
-        
-    Raises
-    ------
-    AssertionError
-        If the specified embedding layer name is not found in the model.
-        
-    Notes
-    -----
-    The class creates a new model that takes the same inputs as the 
-    original model but outputs the activations from the specified 
-    embedding layer. This approach allows for efficient extraction of 
-    embeddings without modifying the original model.
-    """
-    def __init__(self, model, embedding_layer_name):
-        self.model = model
-        layer_names = [layer.name for layer in model.layers]
-        assert embedding_layer_name in layer_names, (
-            f"Layer '{embedding_layer_name}' not found in model."
-        )
-        self.embedding_layer = embedding_layer_name
-
-        embedding = self.model.get_layer(self.embedding_layer).output
-        self.embedding_model = Model(
-            inputs=self.model.input, 
-            outputs=embedding
-            )
-
-    def embeddings(self, X_query, batch_size):
-        """
-        Extract embeddings from the specified layer for input data.
-        
-        This method processes the input data in batches to efficiently
-        generate embeddings while managing memory usage. Each batch is
-        processed separately, and the results are concatenated.
-        
-        Parameters
-        ----------
-        X_query : scipy.sparse.csr_matrix
-            Input data matrix where each row represents a cell/sample.
-        batch_size : int
-            Number of samples to process in each batch.
-            
-        Returns
-        -------
-        numpy.ndarray
-            Array of embeddings for each input sample. The shape will be
-            (n_samples, embedding_dimensions) where embedding_dimensions
-            is determined by the size of the specified layer's output.
-            
-        Notes
-        -----
-        The method uses a `MemoryContext` context manager to help manage
-        memory usage when processing large datasets. It explicitly 
-        deletes intermediate results to minimize memory consumption.
-        """
-        print("Extracting azimuth embeddings:")
-        embedding_batches=[]
-        eval_steps = X_query.shape[0]//batch_size
-
-        for i in range(eval_steps):  
-            with MemoryContext():
-                X_batch = X_query[i*batch_size:(i+1)*batch_size].toarray()
-                embeddings_batch = self.embedding_model.predict(X_batch)
-                embedding_batches.append(embeddings_batch)
-                del X_batch
-
-        with MemoryContext(): 
-            X_final_batch = X_query[eval_steps*batch_size:].toarray()  
-            embeddings_final_batch = self.embedding_model.predict(
-                X_final_batch
-                )
-            embedding_batches.append(embeddings_final_batch)
-            del X_final_batch
-
-        with MemoryContext():    
-            embeddings = tf.concat(embedding_batches, axis=0)
-            embedding_batches.clear()
-
-        return embeddings.numpy()
-
-
-
-class Umaps():
-    """
-    Creates UMAP (Uniform Manifold Approximation and Projection) 
-    embeddings for dimensionality reduction.
-    
-    This class provides a standardized interface for creating UMAP 
-    embeddings from high-dimensional data. UMAP is a dimensionality 
-    reduction technique that can be used for visualization, 
-    preprocessing, or exploratory data analysis.
-    
-    Parameters
-    ----------
-    n_neighbors : int
-        The size of the local neighborhood used for manifold 
-        approximation. Larger values result in more global structure 
-        being preserved at the loss of detailed local structure.
-    n_components : int
-        The dimension of the embedding space. Typically 2 for 
-        visualization purposes.
-    metric : str or callable
-        The metric to use for distance computation in the input space.
-    min_dist : float
-        The minimum distance between points in the embedding space.
-        Smaller values emphasize local structure.
-    umap_lr : float
-        The learning rate for the optimization process.
-    umap_seed : int
-        Random seed for reproducibility.
-    spread : float
-        The scale of the embedding. Larger values spread points further 
-        apart.
-    verbose : bool
-        Whether to display progress information during fitting.
-    init : str
-        How to initialize the embedding. Options include 'spectral', 
-        'random', etc.
-        
-    Attributes
-    ----------
-    umap_model : umap.UMAP
-        The underlying UMAP model instance with the specified parameters.
-        
-    Notes
-    -----
-    The UMAP algorithm is a powerful dimensionality reduction technique 
-    that preserves both local and global structure in the data. It is 
-    particularly useful for visualizing high-dimensional data such as 
-    single-cell genomics data.
-    """
-    def __init__(
-        self, 
-        n_neighbors,
-        n_components,
-        metric,
-        min_dist,
-        umap_lr,
-        umap_seed,
-        spread,
-        verbose,
-        init
-        ):
-
-        self._n_neighbors = n_neighbors
-        self._n_components = n_components
-        self._metric = metric
-        self._min_dist = min_dist
-        self._umap_lr = umap_lr
-        self._umap_seed = umap_seed
-        self._spread = spread
-        self._verbose = verbose
-        self._init = init 
-
-        self.umap_model = umap.UMAP(
-                                    n_neighbors=n_neighbors,   
-                                    n_components=n_components,   
-                                    metric=metric,     
-                                    min_dist=min_dist,   
-                                    learning_rate=umap_lr,    
-                                    random_state=umap_seed,    
-                                    spread=spread,
-                                    verbose=verbose,
-                                    init=init
-                                    )
-
-    def create_umap(self, input_data):
-        """
-        Generate UMAP embeddings from input data.
-        
-        This method fits the UMAP model to the input data and returns
-        the lower-dimensional representation. It uses a memory management
-        context to help handle large datasets efficiently.
-        
-        Parameters
-        ----------
-        input_data : numpy.ndarray or scipy.sparse.csr_matrix
-            The high-dimensional input data to be embedded.
-            Each row represents a sample and each column represents a 
-            feature.
-            
-        Returns
-        -------
-        numpy.ndarray
-            The lower-dimensional embedding of the input data.
-            Shape will be (n_samples, n_components).
-            
-        Notes
-        -----
-        This method can be memory-intensive for large datasets.
-        The MemoryContext is used to help manage memory resources
-        during the UMAP transformation process.
-        
-        Examples
-        --------
-        >>> umap_obj = Umaps(
-        ...                 n_neighbors=15, 
-        ...                 n_components=2, 
-        ...                 metric='euclidean',
-        ...                 min_dist=0.1, 
-        ...                 umap_lr=1.0, 
-        ...                 umap_seed=42,
-        ...                 spread=1.0, 
-        ...                 verbose=False, 
-        ...                 init='spectral'
-        ...                 )
-        >>> embeddings = umap_obj.create_umap(high_dim_data)
-        >>> # embeddings can now be used for visualization or further 
-        >>> # analysis
-        """
-        
-        with MemoryContext():
-            umap_embeddings = self.umap_model.fit_transform(input_data)
-
-        return umap_embeddings
-
-
-class EmbeddingsAndUmap(Embeddings, Umaps):
-    """
-    Combined class for generating neural network embeddings and UMAP 
-    dimensionality reduction.
-    
-    This class inherits from both Embeddings and Umaps to provide a 
-    streamlined workflow for extracting intermediate layer embeddings 
-    from a neural network and then applying UMAP dimensionality 
-    reduction to these embeddings. This is particularly useful for 
-    visualization and exploration of high-dimensional
-    neural network representations.
-    
-    Parameters
-    ----------
-    model : tensorflow.keras.Model
-        The neural network model from which to extract embeddings.
-    embedding_layer_name : str
-        The name of the intermediate layer to extract embeddings from.
-    n_neighbors : int
-        The size of the local neighborhood used for manifold 
-        approximation in UMAP.
-    n_components : int
-        The dimension of the UMAP embedding space (typically 2 for 
-        visualization).
-    metric : str or callable
-        The metric to use for distance computation in the input space.
-    min_dist : float
-        The minimum distance between points in the embedding space.
-    umap_lr : float
-        The learning rate for the UMAP optimization process.
-    umap_seed : int
-        Random seed for UMAP reproducibility.
-    spread : float
-        The scale of the UMAP embedding.
-    verbose : bool
-        Whether to display progress information during UMAP fitting.
-    init : str
-        How to initialize the UMAP embedding.
-        
-    Attributes
-    ----------
-    model : tensorflow.keras.Model
-        The original neural network model.
-    embedding_layer : str
-        The name of the layer used for embedding extraction.
-    embedding_model : tensorflow.keras.Model
-        A derived model that outputs the embeddings from the specified 
-        layer.
-    umap_model : umap.UMAP
-        The UMAP model instance with the specified parameters.
-        
-    Notes
-    -----
-    This class combines the functionality of the Embeddings and Umaps 
-    classes to provide a convenient interface for the common task of 
-    visualizing neural network embeddings using UMAP.
-    """
-    def __init__(
-        self,
-        model,
-        embedding_layer_name,
-        n_neighbors,
-        n_components,
-        metric,
-        min_dist,
-        umap_lr,
-        umap_seed,
-        spread,
-        verbose,
-        init
-        ):
-
-        Embeddings.__init__(self, model, embedding_layer_name)
-        Umaps.__init__(
-            self,
-            n_neighbors,
-            n_components,
-            metric,
-            min_dist,
-            umap_lr,
-            umap_seed,
-            spread,
-            verbose,
-            init
-        )
-
-        
-
-    def create_embeddings_and_umap(self, X_query, batch_size):
-        """
-        Generate both neural network embeddings and their UMAP 
-        representation.
-        
-        This method performs a two-step process:
-        1. Extract embeddings from the specified neural network layer
-        2. Apply UMAP dimensionality reduction to these embeddings
-        
-        The method also calculates and reports the sparsity of the 
-        embeddings, which can be useful diagnostic information.
-        
-        Parameters
-        ----------
-        X_query : scipy.sparse.csr_matrix
-            Input data matrix where each row represents a cell/sample.
-        batch_size : int
-            Number of samples to process in each batch when generating 
-            embeddings.
-            
-        Returns
-        -------
-        tuple
-            A tuple containing two elements:
-            - numpy.ndarray: The original embeddings from the neural 
-                                network
-            - numpy.ndarray: The UMAP embeddings derived from the 
-                                original embeddings
-            
-        Notes
-        -----
-        The combination of neural network embeddings and UMAP is 
-        commonly used in single-cell analysis to visualize 
-        high-dimensional representations in a 2D space while preserving 
-        both local and global structure.
-        
-        Examples
-        --------
-        >>> embeddings_umap = EmbeddingsAndUmap(
-        ...     model=my_model, 
-        ...     embedding_layer_name='dense_2',
-        ...     n_neighbors=15, 
-        ...     n_components=2, 
-        ...     metric='euclidean',
-        ...     min_dist=0.1, 
-        ...     umap_lr=1.0, 
-        ...     umap_seed=42,
-        ...     spread=1.0, 
-        ...     verbose=False, 
-        ...     init='spectral'
-        ... )
-        >>> (
-        ...     embeddings, 
-        ...     umap_coords
-        ...     ) = embeddings_umap.create_embeddings_and_umap(
-        ...     X_query=input_data, 
-        ...     batch_size=256
-        ... )
-        >>> # umap_coords can now be used for visualization
-        """
-        
-        em = self.embeddings(X_query, batch_size)
-        input_dim = em.shape[1] 
-
-        print("Running UMAP:")
-        print(
-            f"    UMAP input: {self.embedding_layer}, "
-            f"{input_dim} dimensions"
-            )
-        
-        sparsity = 1 - (np.count_nonzero(em)/ em.size)
-        print(f"Sparsity on embeddings is {sparsity}.\n")
-
-        umap_embeddings = self.create_umap(em)
-
-        return em, umap_embeddings
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-            
-
-
-
-
-
-
-
-
-    
-
-
-
-
-    
-
-
-
-
-
-
-    
-
-      
-    
-    
-
-
-
-
-
-
-
-
-
-
-
-
-        
-     
-
-    
-    
-
-
-
-
-
-
-
-
-            
-
-
-        
-
-
-
-

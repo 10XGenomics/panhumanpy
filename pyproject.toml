@@ -4,30 +4,52 @@ build-backend = "hatchling.build"
 
 [project]
 name = "panhumanpy"
-version = "1.0.0"
-description = "A Python package for automated cell type annotation in scRNA-seq using Azimuth Neural Network."
+version = "1.1.0"
+description = "Hierarchical human cell type annotation with the Azimuth Neural Network"
 readme = "README.md"
-license = {file = "LICENSE"}
-requires-python = ">=3.9"
+license = {text = "MIT"}
+requires-python = ">=3.9,<3.14"
+authors = [
+    {name = "Satija Lab, New York Genome Center"},
+    {name = "10x Genomics"},
+]
+keywords = ["single-cell", "cell type annotation", "scRNA-seq", "Azimuth"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
 dependencies = [
     "anndata",
-    "jupyter>=1.0.0",
     "numpy",
     "pandas",
-    "plotly",
     "scipy",
+    "onnx",
+    "onnxruntime",
+    "scanpy",
     "scikit-learn==1.6.0",
-    "tensorflow==2.17",
     "umap-learn",
-    "xarray",
 ]
 
+[project.urls]
+Homepage = "https://github.com/10XGenomics/panhumanpy"
+Issues = "https://github.com/10XGenomics/panhumanpy/issues"
+Preprint = "https://doi.org/10.64898/2026.07.16.738997"
+
 [project.optional-dependencies]
-gpu = ["tensorflow[and-cuda]==2.17"]
+notebook = ["jupyter>=1.0.0"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/panhumanpy"]
 
 [tool.pixi.project]
 channels = ["conda-forge"]
-platforms = ["win-64", "linux-64", "linux-aarch64", "osx-arm64"]
+platforms = ["win-64", "linux-64", "linux-aarch64", "osx-arm64", "osx-64"]
 
 [tool.pixi.dependencies]
 python = ">=3.12, <3.13"

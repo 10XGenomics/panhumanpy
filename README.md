@@ -1,83 +1,105 @@
 # panhumanpy
 
-**Current version: 1.0.0 (Orion)**
+Hierarchical cell type annotation for human single-cell RNA-seq data using the
+Azimuth Neural Network. Given an expression matrix, `panhumanpy` predicts a
+full cell type hierarchy for every cell, provides calibrated confidence
+scores, and can refine labels to consistent broad, medium, and fine
+granularity levels.
 
-A package for unified and scalable organism-wide cell annotation in single-cell and spatial transcriptomics.
+## Acknowledgments
 
-Uses the Pan-human Azimuth neural network.
-
-## Prerequisites
-
-- `python` >=3.9
-- `pip`
-- `git`
+Pan-human Azimuth was developed by the [Satija Lab](https://satijalab.org) at
+the New York Genome Center, in collaboration with 10x Genomics and partners
+through NIH HuBMAP. The model, training data curation, and original `panhumanpy`
+package are the work of the Satija Lab and co-authors; this repository is
+maintained with 10x Genomics. We are grateful to Rahul Satija and the Satija
+Lab for making this resource available.
 
 ## Installation
 
-To install the base version of the package (with CPU support only), run:
+Requires Python 3.9 to 3.13.
 
 ```bash
-pip install panhumanpy
+pip install git+https://github.com/10XGenomics/panhumanpy.git
 ```
 
-or to install from GitHub, run:
+For GPU inference, replace the CPU runtime with the GPU build of ONNX Runtime
+(the two packages share files, so install only one of them):
 
 ```bash
-pip install git+https://github.com/satijalab/panhumanpy.git
+pip uninstall -y onnxruntime
+pip install onnxruntime-gpu
 ```
 
-If you require GPU acceleration for enhanced performance on compatible hardware, install the package with GPU dependencies:
+panhumanpy uses the CUDA provider automatically when it is available and falls
+back to the CPU otherwise.
+
+## Quick start
+
+```python
+import panhumanpy as ph
+import scanpy as sc
+
+# Raw integer counts from a 10x Genomics filtered_feature_bc_matrix.h5 file
+query = sc.read_10x_h5("sample_filtered_feature_bc_matrix.h5")
+query.var_names_make_unique()
+
+azimuth = ph.AzimuthNN_base(model_version="v1")
+azimuth.query_adata(query)
+azimuth.process_query()
+azimuth.run_inference_model()
+azimuth.calibrate_predictions()
+azimuth.process_outputs()
+azimuth.refine_labels(refine_level="broad")
+azimuth.update_cells_meta()
+
+annotated = azimuth.pack_adata(save_path="annotated.h5ad")
+```
+
+The input is a 10x Genomics `filtered_feature_bc_matrix.h5` file, read with
+`scanpy.read_10x_h5` as above.
+
+The same can be done from the command line. `annotate` reads a 10x Genomics
+`.h5` file (or an `.h5ad` file) and writes the annotated data next to the input
+as `<name>_ANN.h5ad`:
 
 ```bash
-pip install panhumanpy[gpu]
+annotate /path/to/sample_filtered_feature_bc_matrix.h5
 ```
 
-or from GitHub:
+See `annotate --help` for options. `AzimuthNN_base.query_h5ad()` accepts the
+same file types.
 
+## Models
 
-```bash
-pip install git+https://github.com/satijalab/panhumanpy.git#egg=panhumanpy[gpu]
-```
+Model weights (ONNX), label encoders, and the feature panel ship inside the
+package under `src/panhumanpy/_tools/`.
 
-## Model Versions
-
-panhumanpy uses versioned models corresponding to major package releases. The package defaults to model 'v{i}' where i is the major package version. For panhumanpy 1.0.0 (Orion), the default model version is 'v1'. For most users, the default version is recommended. The user can also choose to use a different model version as outlined in the tutorial mentioned below. 
-
-Currently available model versions: 'v0', 'v1'
-
-## Model Weights
-
-Model weights are hosted on Zenodo and downloaded automatically on first use, cached in `~/.cache/panhumanpy/`. No manual download is required.
-
-| Field | Detail |
-|---|---|
-| DOI | https://doi.org/10.5281/zenodo.20401417 |
-| Models | v0, v1 |
-| License | CC BY 4.0 |
-
-## Cell Ontology Mapping
-
-panhumanpy includes a built-in crosswalk that maps Pan-human Azimuth cell type annotations to [Cell Ontology](https://obofoundry.org/ontology/cl.html) (CL) terms. This mapping is versioned alongside the model and can be applied to annotation outputs via the `map_to_cell_ontology` function in `ANNotate_tools` or the `map_to_cell_ontology` method on `AzimuthNN` and `AzimuthNN_base`.
-
-**Crosswalk provenance:**
-
-| Field | Detail |
-|---|---|
-| Title | Crosswalk of Pan-human Azimuth Types annotated cells to Cell Ontology |
-| Author | Aleix Puig-Barbe |
-| Author ORCID | 0000-0001-6677-8489 |
-| Reviewers | Bruce Herr II, Katy Borner, Jie Zheng |
-| Reviewer ORCIDs | 0000-0002-6703-7647, 0000-0002-3321-6137, 0000-0002-2999-0103 |
-| Data DOI | https://doi.org/10.48539/HBM727.TLKL.237 |
-| Date | December 15, 2025 |
-| Version | v1.1 |
+| Version        | Notes                                                              |
+|----------------|--------------------------------------------------------------------|
+| `v0`           | Initial model                                                      |
+| `v1` (default) | Adds calibrated predictions (entropy-informed temperature scaling) |
 
 ## Tutorial
 
-For an introductory tutorial, please check out this [notebook](https://github.com/satijalab/panhumanpy/blob/main/tutorial_panhumanpy.ipynb).
+See [tutorial_panhumanpy.ipynb](tutorial_panhumanpy.ipynb). Set `query_path` in
+the notebook to your own 10x Genomics `filtered_feature_bc_matrix.h5` file;
+install the notebook extra with `pip install "panhumanpy[notebook]"`.
 
-For more information on Pan-human Azimuth please visit our [website](https://satijalab.org/pan_human_azimuth/).
+## Citation
 
-## Preprint
+If you use Pan-human Azimuth, please cite:
 
-A pre-print on the development and applications of Pan-human Azimuth is now on [bioRxiv](https://www.biorxiv.org/content/10.64898/2026.07.16.738997v1).
+> Sarkar, S., Li, Z., Molla, G., Shenoy, A., Zhang, B., Collins, D.,
+> Vasilevsky, N., Gaut, J. P., Puig-Barbe, A., Bueckle, A.,
+> Osumi-Sutherland, D., Börner, K., Jain, S., & Satija, R.
+> *Organism-scale annotation with Pan-human Azimuth.* bioRxiv (2026).
+> <https://doi.org/10.64898/2026.07.16.738997>
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+MIT. See [LICENSE](LICENSE).

@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite the preprint below."
+title: "panhumanpy"
+license: MIT
+repository-code: "https://github.com/10XGenomics/panhumanpy"
+preferred-citation:
+  type: article
+  title: "Organism-scale annotation with Pan-human Azimuth"
+  journal: "bioRxiv"
+  year: 2026
+  doi: "10.64898/2026.07.16.738997"
+  authors:
+    - {family-names: Sarkar, given-names: S.}
+    - {family-names: Li, given-names: Z.}
+    - {family-names: Molla, given-names: G.}
+    - {family-names: Shenoy, given-names: A.}
+    - {family-names: Zhang, given-names: B.}
+    - {family-names: Collins, given-names: D.}
+    - {family-names: Vasilevsky, given-names: N.}
+    - {family-names: Gaut, given-names: J. P.}
+    - {family-names: Puig-Barbe, given-names: A.}
+    - {family-names: Bueckle, given-names: A.}
+    - {family-names: Osumi-Sutherland, given-names: D.}
+    - {family-names: Börner, given-names: K.}
+    - {family-names: Jain, given-names: S.}
+    - {family-names: Satija, given-names: R.}
